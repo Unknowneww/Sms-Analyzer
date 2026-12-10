@@ -113,7 +113,80 @@ export interface SafetyActionItem {
   category: 'immediate' | 'verification' | 'reporting';
 }
 
-export type AnalysisSource = 'preset_local' | 'live_hybrid' | 'local_fallback';
+export type AnalysisSource = 'preset_local' | 'live_hybrid' | 'local_fallback' | 'ml_offline';
+
+export const SMS_INTENT_CATEGORIES = [
+  'Banking & KYC Phishing',
+  'Utility & Bill Disconnection Scam',
+  'Job, Internship & Task Fraud',
+  'Courier, Parcel & Customs Smishing',
+  'Campus, Scholarship & Penalty Fraud',
+  'Prize, Lottery & Loan Bait',
+  'Legitimate OTP & Banking Alert',
+  'Legitimate Notice, Delivery & Personal',
+] as const;
+
+export type SmsIntentCategory = (typeof SMS_INTENT_CATEGORIES)[number];
+
+export interface MlFeatureAttribution {
+  feature: string;
+  label: string;
+  kind: 'token' | 'bigram' | 'behavioral';
+  contribution: number;
+  direction: 'risk' | 'safe';
+  matchedText?: string;
+}
+
+export interface MlTokenSpan {
+  start: number;
+  end: number;
+  text: string;
+  weight: number;
+  polarity: 'risk' | 'safe' | 'neutral';
+}
+
+export interface MlManipulationAxis {
+  axis: 'Urgency' | 'Fear / Penalty' | 'Financial / Greed' | 'Authority' | 'Obfuscation';
+  score: number;
+}
+
+export interface MlExtractedEntities {
+  urls: string[];
+  phoneNumbers: string[];
+  upiIds: string[];
+  amounts: string[];
+  brands: string[];
+  detectedSenderHint: string | null;
+}
+
+export interface MlIntentProbability {
+  category: SmsIntentCategory;
+  probability: number;
+  isScamIntent: boolean;
+}
+
+export interface MlAnalysisResult {
+  modelName: string;
+  modelVersion: string;
+  inferenceTimeMs: number;
+  scamProbability: number;
+  scamPercentage: number;
+  confidence: 'High Certainty' | 'Moderate Certainty' | 'Borderline';
+  predictedIntent: SmsIntentCategory;
+  intentDistribution: MlIntentProbability[];
+  topRiskDrivers: MlFeatureAttribution[];
+  topSafetyDrivers: MlFeatureAttribution[];
+  tokenSpans: MlTokenSpan[];
+  manipulationProfile: MlManipulationAxis[];
+  entities: MlExtractedEntities;
+  evaluationMetrics: {
+    corpusSize: number;
+    cvAccuracy: number;
+    cvPrecision: number;
+    cvRecall: number;
+    cvF1: number;
+  };
+}
 
 export interface AnalysisResponse {
   apiVersion: typeof API_VERSION;
@@ -134,6 +207,7 @@ export interface AnalysisResponse {
   combinedVerdict: CombinedVerdict;
   safetyActions: SafetyActionItem[];
   disclaimer: string;
+  mlAnalysis?: MlAnalysisResult;
 }
 
 export interface ApiErrorResponse {

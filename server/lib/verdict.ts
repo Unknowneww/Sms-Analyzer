@@ -1,5 +1,6 @@
 import type {
   CombinedVerdict,
+  MlAnalysisResult,
   RiskLevel,
   SafetyActionItem,
   ScamDnaItem,
@@ -32,6 +33,9 @@ export function scoreToRiskLevel(score: number): RiskLevel {
 export interface VerdictOptions {
   isLocalFallback?: boolean;
   mergedScamDna?: ScamDnaItem[];
+  mlAnalysis?: MlAnalysisResult;
+  mlHighlightedPhrases?: string[];
+  mlRedFlags?: string[];
 }
 
 export function buildCombinedVerdict(
@@ -134,14 +138,34 @@ export function buildCombinedVerdict(
   }
   const deterministicEvidenceScore = Math.min(100, deduplicatedWeightSum);
 
-  // Reconcile model judgement with deduplicated evidence score while preventing prompt-injection suppression
+  // Reconcile ML model, optional Gemini judgement, and deduplicated deterministic evidence score
   let finalScore: number;
-  if (!model || options.isLocalFallback) {
+  const mlScore = options.mlAnalysis?.scamPercentage;
+
+  if (options.isLocalFallback) {
+    finalScore =
+      mlScore !== undefined
+        ? Math.max(deterministicEvidenceScore, Math.round(deterministicEvidenceScore * 0.55 + mlScore * 0.45))
+        : deterministicEvidenceScore;
+  } else if (!model && mlScore !== undefined) {
+    // Primary CampusShield-SmishNet ML + Deterministic + URL Intelligence mode:
+    // Use ML probability directly when few deterministic triggers exist, and never drag high-confidence ML down
+    // due to partial regex coverage on novel real-life SMS wording.
+    if (triggerWeights.size === 0) {
+      finalScore = mlScore;
+    } else {
+      const blended = Math.round(deterministicEvidenceScore * 0.45 + mlScore * 0.55);
+      finalScore = Math.max(mlScore, blended, Math.min(deterministicEvidenceScore, 95));
+    }
+  } else if (!model) {
     finalScore = deterministicEvidenceScore;
   } else if (triggerWeights.size === 0) {
-    finalScore = Math.min(model.riskScore, 34);
+    const baseScore = mlScore !== undefined ? Math.round(model.riskScore * 0.5 + mlScore * 0.5) : model.riskScore;
+    finalScore = Math.min(baseScore, 34);
   } else {
-    const blended = Math.round(deterministicEvidenceScore * 0.6 + model.riskScore * 0.4);
+    const modelComposite =
+      mlScore !== undefined ? Math.round(model.riskScore * 0.65 + mlScore * 0.35) : model.riskScore;
+    const blended = Math.round(deterministicEvidenceScore * 0.55 + modelComposite * 0.45);
     finalScore = Math.max(blended, Math.min(deterministicEvidenceScore, 95));
   }
 
@@ -163,9 +187,13 @@ export function buildCombinedVerdict(
     'Risk score is an explainable heuristic and AI model estimate, not a mathematical probability of fraud.',
   ];
 
-  if (options.isLocalFallback || !model) {
+  if (options.isLocalFallback) {
     verificationLimitations.push(
-      'Primary Gemini AI contextual analysis was temporarily unavailable; this report reflects deterministic local Scam DNA, TRAI sender, and URL intelligence checks only.',
+      'Primary Gemini AI contextual analysis was temporarily unavailable; this report reflects CampusShield-SmishNet ML, deterministic local Scam DNA, TRAI sender, and URL intelligence checks.',
+    );
+  } else if (!model && options.mlAnalysis) {
+    verificationLimitations.push(
+      `Classified locally via ${options.mlAnalysis.modelName} (${(options.mlAnalysis.evaluationMetrics.cvAccuracy * 100).toFixed(1)}% 5-fold CV accuracy) with zero third-party LLM data sharing.`,
     );
   }
 
@@ -207,13 +235,18 @@ export function buildCombinedVerdict(
   const mergedHighlightedPhrases = Array.from(
     new Set([
       ...deterministic.highlightedPhrases,
+      ...(options.mlHighlightedPhrases ?? []),
       ...(model?.highlightedPhrases ?? []),
       ...effectiveScamDna.map((d) => d.supportingText),
     ]),
   ).slice(0, 14);
 
   const mergedRedFlags = Array.from(
-    new Set([...deterministic.redFlags, ...(model?.redFlags ?? [])]),
+    new Set([
+      ...deterministic.redFlags,
+      ...(options.mlRedFlags ?? []),
+      ...(model?.redFlags ?? []),
+    ]),
   ).slice(0, 10);
 
   const safetyActions = buildContextSafetyActions(

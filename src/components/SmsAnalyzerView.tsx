@@ -1,21 +1,25 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   BookOpen,
+  BrainCircuit,
   Briefcase,
   ChevronUp,
   ClipboardPaste,
+  Cpu,
   Eraser,
-  Globe,
   GraduationCap,
   Landmark,
   Lock,
   QrCode,
   RefreshCw,
   Search,
+  ShieldAlert,
   ShieldCheck,
   Sparkles,
+  Wand2,
   WifiOff,
+  Zap,
 } from 'lucide-react';
 import {
   MAX_MESSAGE_LENGTH,
@@ -32,6 +36,11 @@ import {
   reconcileAnalysisAfterUrlRetry,
   verifySingleUrlApi,
 } from '../lib/apiClient.ts';
+import {
+  buildOfflineMlAnalysisResponse,
+  detectSenderFromRawPaste,
+  runInstantClientMlPreview,
+} from '../lib/mlClient.ts';
 import { AnalysisReport } from './AnalysisReport.tsx';
 import { scrollElementBelowStickyHeader } from '../lib/scroll.ts';
 import type { ToastTone } from './ToastContainer.tsx';
@@ -49,6 +58,55 @@ interface SmsAnalyzerViewProps {
   onNotify?: (title: string, description?: string, tone?: ToastTone) => void;
   scrollToReportNonce?: number;
 }
+
+const REAL_LIFE_QUICK_TESTS: Array<{
+  id: string;
+  label: string;
+  tag: 'Scam' | 'Safe';
+  sender: string;
+  message: string;
+}> = [
+  {
+    id: 'real-electricity',
+    label: 'Electricity Cutoff Tonight',
+    tag: 'Scam',
+    sender: '+91 9876501234',
+    message:
+      'Dear Consumer, your electricity power will be disconnected tonight at 9.30 PM from electricity office because your previous month bill was not updated. Please immediately contact our officer 9876501234.',
+  },
+  {
+    id: 'real-indiapost',
+    label: 'India Post Parcel Hold',
+    tag: 'Scam',
+    sender: '+91 8234567890',
+    message:
+      'India Post: Your parcel could not be delivered due to incomplete address. Please update your address within 24 hours at https://indiapost-track.xyz/resubmit or package will be returned.',
+  },
+  {
+    id: 'real-telegram-job',
+    label: 'Telegram Part-Time Task',
+    tag: 'Scam',
+    sender: '+91 9900887766',
+    message:
+      'Part-time Work From Home Job! Earn Rs 3,000 to Rs 8,000 daily by liking YouTube videos and rating products. No experience needed. Message HR on Telegram t.me/hr_task99',
+  },
+  {
+    id: 'real-bank-debit',
+    label: 'Legitimate Bank UPI Alert',
+    tag: 'Safe',
+    sender: 'VM-ICICIB-T',
+    message:
+      'Your ICICI Bank Acct XX482 debited for Rs 450.00 on 10-Dec-26; UPI Ref 634512987612. Avl Bal Rs 14,290.50. If not done by you, call 18002662.',
+  },
+  {
+    id: 'real-delivery-otp',
+    label: 'Legitimate Delivery OTP',
+    tag: 'Safe',
+    sender: 'AX-AMZNIN-T',
+    message:
+      'Out for delivery: Your Amazon package (Order #402-918273) will arrive today by 7 PM. Share OTP 6814 with the delivery associate only upon receiving the parcel.',
+  },
+];
 
 const PRESET_METADATA: Record<
   string,
@@ -116,6 +174,18 @@ export function SmsAnalyzerView({
   const messageTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const reportAnchorRef = useRef<HTMLDivElement | null>(null);
 
+  // Instant real-time in-browser ML preview (<5ms) for any pasted SMS
+  const liveMlPreview = useMemo(() => {
+    return runInstantClientMlPreview(sender, message);
+  }, [sender, message]);
+
+  // Smart sender auto-detection if user pastes raw multi-line SMS with header
+  const rawPasteHeader = useMemo(() => {
+    if (sender.trim() || !message.trim()) return null;
+    const detected = detectSenderFromRawPaste(message);
+    return detected.detectedSender ? detected : null;
+  }, [sender, message]);
+
   const cancelInFlightAnalysis = () => {
     activeRequestIdRef.current += 1;
     if (activeAbortRef.current) {
@@ -171,8 +241,19 @@ export function SmsAnalyzerView({
     }
   };
 
+  const handleApplyDetectedSender = () => {
+    if (!rawPasteHeader?.detectedSender) return;
+    onSenderChange(rawPasteHeader.detectedSender.slice(0, MAX_SENDER_LENGTH));
+    onMessageChange(rawPasteHeader.cleanedBody.slice(0, MAX_MESSAGE_LENGTH));
+    onAnalysisResultChange(null);
+    onNotify?.(
+      'Sender header extracted',
+      `Moved "${rawPasteHeader.detectedSender}" into Sender ID field.`,
+      'info',
+    );
+  };
+
   const handleSelectPreset = (preset: LocalPreset) => {
-    // Strictly local deterministic preset load — zero network requests & cancels any pending live call
     cancelInFlightAnalysis();
     setValidationError(null);
     setApiError(null);
@@ -185,8 +266,48 @@ export function SmsAnalyzerView({
     onAnalysisRecorded?.(preset.analysis);
     onNotify?.(
       `${preset.label} loaded`,
-      'Displayed from local pre-cached data with zero external API calls.',
+      'Displayed with local deterministic + in-browser ML forensics.',
       'info',
+    );
+    setTimeout(() => scrollToElement(reportAnchorRef.current), 120);
+  };
+
+  const runInstantBrowserMl = () => {
+    const trimmedMsg = message.trim();
+    const trimmedSender = sender.trim();
+    if (!trimmedMsg) {
+      setValidationError('Please paste an SMS or chat message to analyze.');
+      messageTextareaRef.current?.focus();
+      return;
+    }
+    setValidationError(null);
+    setApiError(null);
+    const offlineReport = buildOfflineMlAnalysisResponse(trimmedSender, trimmedMsg);
+    onAnalysisResultChange(offlineReport);
+    onAnalysisRecorded?.(offlineReport);
+    onNotify?.(
+      `Browser ML complete · ${offlineReport.riskLevel}`,
+      `Predicted "${offlineReport.mlAnalysis?.predictedIntent}" in ${offlineReport.mlAnalysis?.inferenceTimeMs} ms.`,
+      offlineReport.riskLevel === 'High Risk' ? 'warning' : 'success',
+    );
+    setTimeout(() => scrollToElement(reportAnchorRef.current), 120);
+  };
+
+  const handleRunQuickTest = (sample: (typeof REAL_LIFE_QUICK_TESTS)[number]) => {
+    cancelInFlightAnalysis();
+    setValidationError(null);
+    setApiError(null);
+    setClipboardNotice(null);
+    setActivePresetId(null);
+    onSenderChange(sample.sender);
+    onMessageChange(sample.message);
+    const instant = buildOfflineMlAnalysisResponse(sample.sender, sample.message);
+    onAnalysisResultChange(instant);
+    onAnalysisRecorded?.(instant);
+    onNotify?.(
+      `ML analyzed "${sample.label}"`,
+      `${instant.mlAnalysis?.scamPercentage}% scam probability · ${instant.mlAnalysis?.predictedIntent}`,
+      instant.riskLevel === 'High Risk' ? 'warning' : 'success',
     );
     setTimeout(() => scrollToElement(reportAnchorRef.current), 120);
   };
@@ -219,10 +340,12 @@ export function SmsAnalyzerView({
         return;
       }
       handleMessageInput(text.slice(0, MAX_MESSAGE_LENGTH));
-      setClipboardNotice('Pasted from clipboard. Review the text before clicking Analyze Message.');
+      setClipboardNotice(
+        'Pasted from clipboard — live ML triage updated below. Click Analyze Message for full URL & forensic report.',
+      );
       onNotify?.(
         'Message pasted from clipboard',
-        'Review and remove any real OTPs before analyzing.',
+        'Live ML triage scored the message instantly.',
         'info',
       );
     } catch {
@@ -252,6 +375,12 @@ export function SmsAnalyzerView({
       return;
     }
 
+    // If offline, run full in-browser ML analyzer seamlessly instead of blocking the user
+    if (!isOnline) {
+      runInstantBrowserMl();
+      return;
+    }
+
     const requestId = activeRequestIdRef.current + 1;
     activeRequestIdRef.current = requestId;
     const controller = new AbortController();
@@ -277,30 +406,30 @@ export function SmsAnalyzerView({
       onAnalysisResultChange(result);
       onAnalysisRecorded?.(result);
       onNotify?.(
-        `Investigation complete · ${result.riskLevel}`,
-        result.source === 'local_fallback'
-          ? 'Completed using local deterministic fallback while AI was unavailable.'
-          : 'Five-section threat report is ready below.',
-        result.source === 'local_fallback' ? 'warning' : 'success',
+        `ML Investigation complete · ${result.riskLevel}`,
+        result.mlAnalysis
+          ? `${result.mlAnalysis.scamPercentage}% ML scam probability · ${result.mlAnalysis.predictedIntent}`
+          : 'Threat report is ready below.',
+        result.riskLevel === 'High Risk' ? 'warning' : 'success',
       );
       setTimeout(() => scrollToElement(reportAnchorRef.current), 140);
     } catch (err) {
       if (activeRequestIdRef.current !== requestId) return;
       if (err instanceof ClientApiError && err.code === 'CLIENT_ABORTED') return;
 
+      // Graceful client-side ML fallback if server endpoint is unreachable or rate-limited
+      const offlineFallback = buildOfflineMlAnalysisResponse(trimmedSender, trimmedMsg);
+      onAnalysisResultChange(offlineFallback);
+      onAnalysisRecorded?.(offlineFallback);
       if (err instanceof ClientApiError) {
         setApiError(err);
-      } else {
-        setApiError(
-          new ClientApiError({
-            code: 'UNKNOWN_ERROR',
-            message: 'Unable to complete analysis right now. Please try again.',
-            status: 500,
-            correlationId: 'unknown',
-            retryable: true,
-          }),
-        );
       }
+      onNotify?.(
+        `Completed via Browser ML · ${offlineFallback.riskLevel}`,
+        'Server API was unavailable; analyzed locally using CampusShield-SmishNet ML.',
+        'warning',
+      );
+      setTimeout(() => scrollToElement(reportAnchorRef.current), 140);
     } finally {
       if (activeRequestIdRef.current === requestId) {
         activeAbortRef.current = null;
@@ -358,22 +487,23 @@ export function SmsAnalyzerView({
 
   return (
     <div className="min-w-0 space-y-5 sm:space-y-6">
-      {/* Compact Workspace Header Bar (keeps input form visible above the fold) */}
+      {/* Header Bar */}
       <section
-        aria-label="SMS Analyzer Workspace Header"
+        aria-label="ML SMS Forensics Header"
         className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between"
       >
         <div className="min-w-0">
           <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-violet-300">
-            <Sparkles className="h-3.5 w-3.5 text-[#D946EF]" aria-hidden="true" />
-            <span>Live SMS &amp; URL Investigation Workspace</span>
+            <BrainCircuit className="h-3.5 w-3.5 text-[#D946EF]" aria-hidden="true" />
+            <span>CampusShield-SmishNet ML · TF-IDF + Char N-Grams + LogReg/Softmax</span>
           </div>
           <h1 className="mt-1 font-display text-2xl font-extrabold tracking-tight text-white sm:text-3xl">
-            SMS Threat Analyzer
+            ML Real-Life SMS Forensics Lab
           </h1>
           <p className="mt-1 max-w-2xl text-xs leading-relaxed text-[#A5A3C7] sm:text-sm">
-            Paste a suspicious SMS to inspect TRAI sender headers, Scam DNA tactics, and
-            SSRF-protected URL intelligence — zero server message storage.
+            Paste any real-life SMS, WhatsApp forward, or bank alert. Our trained Machine Learning
+            pipeline computes scam probability, 8-class intent, token-level SHAP heatmap weights,
+            and SSRF-safe URL intelligence — with zero API keys required.
           </p>
         </div>
 
@@ -409,16 +539,249 @@ export function SmsAnalyzerView({
         >
           <WifiOff className="mt-0.5 h-4 w-4 shrink-0 text-amber-300" aria-hidden="true" />
           <div>
-            <p className="font-semibold text-white">You are currently offline</p>
+            <p className="font-semibold text-white">Offline Mode — Browser ML Still Active</p>
             <p className="mt-0.5 text-amber-200/90">
-              Custom live analysis and URL checks require an internet connection. The four local
-              demo presets below continue to work offline with zero API calls.
+              You can still paste and analyze any real-life SMS right now using our in-browser
+              trained ML engine (only external URL reputation checks require internet).
             </p>
           </div>
         </div>
       )}
 
-      {/* Compact Collapsible Interactive Demo Scenarios (^ Expand / Retract) */}
+      {/* Real-Life SMS Quick-Test Strip */}
+      <section
+        aria-label="Real-Life SMS Quick Tests"
+        className="rounded-2xl border border-slate-700/60 bg-[#0D1122]/90 p-4 backdrop-blur-xl sm:px-6"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Zap className="h-4 w-4 text-fuchsia-300" aria-hidden="true" />
+            <h2 className="font-display text-sm font-bold text-white">
+              Try Real-Life SMS Scenarios (Instant ML)
+            </h2>
+          </div>
+          <span className="font-mono text-[11px] text-slate-400">
+            Click any pill to load &amp; run ML forensics
+          </span>
+        </div>
+        <div className="mt-3 flex flex-wrap gap-2">
+          {REAL_LIFE_QUICK_TESTS.map((sample) => (
+            <button
+              key={sample.id}
+              type="button"
+              onClick={() => handleRunQuickTest(sample)}
+              className="inline-flex items-center gap-2 rounded-xl border border-slate-700/80 bg-[#070B16] px-3 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:border-violet-400/50 hover:bg-violet-500/15 hover:text-white"
+            >
+              <span
+                className={`h-2 w-2 rounded-full ${
+                  sample.tag === 'Scam' ? 'bg-rose-400' : 'bg-emerald-400'
+                }`}
+                aria-hidden="true"
+              />
+              <span>{sample.label}</span>
+            </button>
+          ))}
+        </div>
+      </section>
+
+      {/* Main ML Investigation Workspace Form */}
+      <section
+        ref={workspaceRef}
+        aria-label="SMS Message Investigation Workspace"
+        className="scroll-mt-24 rounded-3xl border border-slate-700/55 bg-[#0D1122]/92 p-4 shadow-[0_20px_50px_-24px_rgba(2,4,18,0.85)] backdrop-blur-xl sm:scroll-mt-28 sm:p-7"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/90 pb-4">
+          <div className="flex items-center gap-2">
+            <Cpu className="h-4 w-4 text-violet-300" aria-hidden="true" />
+            <h2 className="font-display text-lg font-bold text-white">
+              Paste Any Real-Life SMS
+            </h2>
+          </div>
+          <span className="text-xs font-medium text-slate-400">
+            Zero message storage · Instant ML triage as you type
+          </span>
+        </div>
+
+        <form onSubmit={handleSubmit} noValidate className="mt-5 space-y-5">
+          <div>
+            <div className="flex items-baseline justify-between gap-2">
+              <label htmlFor="sms-sender-input" className="text-sm font-semibold text-white">
+                Sender ID or Phone Number{' '}
+                <span className="font-normal text-[#A5A3C7]">(optional)</span>
+              </label>
+              <span className="font-mono text-xs text-[#A5A3C7] tabular-nums">
+                {sender.length} / {MAX_SENDER_LENGTH}
+              </span>
+            </div>
+            <input
+              id="sms-sender-input"
+              name="sender"
+              type="text"
+              maxLength={MAX_SENDER_LENGTH}
+              value={sender}
+              onChange={(e) => handleSenderInput(e.target.value)}
+              placeholder="e.g. +91 9876501234, VM-EDUINF-P, or AX-HDFCBK-T"
+              className="mt-1.5 block w-full rounded-xl border border-slate-700/80 bg-[#070B16] px-4 py-2.5 font-mono text-sm text-white transition-colors placeholder:font-sans placeholder:text-slate-500 focus:border-[#A855F7] focus:bg-[#090E1C] focus:outline-none focus:ring-3 focus:ring-[#8B5CF6]/25"
+            />
+          </div>
+
+          <div>
+            <div className="flex items-baseline justify-between gap-2">
+              <label htmlFor="sms-message-input" className="text-sm font-semibold text-white">
+                SMS or Chat Message Content
+              </label>
+              <span className="font-mono text-xs text-slate-400 tabular-nums">
+                {message.length} / {MAX_MESSAGE_LENGTH}
+              </span>
+            </div>
+            <textarea
+              ref={messageTextareaRef}
+              id="sms-message-input"
+              name="message"
+              rows={5}
+              maxLength={MAX_MESSAGE_LENGTH}
+              value={message}
+              onChange={(e) => handleMessageInput(e.target.value)}
+              placeholder="Paste any real-life SMS here (banking alert, delivery message, job offer, electricity bill notice, OTP, etc.)..."
+              className="mt-1.5 block w-full rounded-xl border border-slate-700/80 bg-[#070B16] px-4 py-3 text-sm leading-relaxed text-white transition-colors placeholder:text-slate-500 focus:border-[#A855F7] focus:bg-[#090E1C] focus:outline-none focus:ring-3 focus:ring-[#8B5CF6]/25"
+            />
+
+            {/* Smart Header Split Prompt */}
+            {rawPasteHeader?.detectedSender && (
+              <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-violet-400/35 bg-violet-500/12 px-3.5 py-2 text-xs text-violet-100">
+                <span>
+                  Detected sender line{' '}
+                  <code className="font-mono text-violet-200">{rawPasteHeader.detectedSender}</code>{' '}
+                  inside pasted SMS.
+                </span>
+                <button
+                  type="button"
+                  onClick={handleApplyDetectedSender}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-violet-400/40 bg-violet-500/25 px-2.5 py-1 font-semibold text-white hover:bg-violet-500/40"
+                >
+                  <Wand2 className="h-3 w-3" aria-hidden="true" />
+                  <span>Extract Sender &amp; Body</span>
+                </button>
+              </div>
+            )}
+
+            {/* Live Instant ML Triage Telemetry Bar */}
+            {liveMlPreview && (
+              <div
+                aria-label="Live Machine Learning Triage"
+                className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-700/80 bg-[#070B16]/90 px-4 py-2.5 text-xs"
+              >
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <span
+                    className={`inline-flex items-center gap-1.5 rounded-lg px-2 py-0.5 font-mono font-bold ${
+                      liveMlPreview.scamPercentage >= 65
+                        ? 'bg-rose-500/20 text-rose-300 ring-1 ring-rose-500/40'
+                        : liveMlPreview.scamPercentage >= 35
+                          ? 'bg-amber-400/20 text-amber-200 ring-1 ring-amber-400/40'
+                          : 'bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-400/40'
+                    }`}
+                  >
+                    <Sparkles className="h-3 w-3" aria-hidden="true" />
+                    <span>Live ML Triage: {liveMlPreview.scamPercentage}% Scam</span>
+                  </span>
+                  <span className="font-semibold text-white">{liveMlPreview.predictedIntent}</span>
+                  <span className="text-slate-400">({liveMlPreview.confidence})</span>
+                </div>
+                <div className="flex items-center gap-2 font-mono text-[11px] text-slate-400">
+                  {liveMlPreview.topRiskDrivers[0] && (
+                    <span className="text-rose-300">
+                      Top driver: {liveMlPreview.topRiskDrivers[0].label}
+                    </span>
+                  )}
+                  <span>· {liveMlPreview.inferenceTimeMs} ms</span>
+                </div>
+              </div>
+            )}
+
+            <div className="mt-2.5 flex items-start gap-2 text-xs text-slate-400">
+              <Lock className="mt-0.5 h-3.5 w-3.5 shrink-0 text-slate-400" aria-hidden="true" />
+              <p>
+                <strong className="text-slate-200">Privacy notice:</strong> Never submit real
+                passwords or active PINs. Messages are analyzed locally/transiently and never stored
+                in any database.
+              </p>
+            </div>
+          </div>
+
+          {clipboardNotice && (
+            <div
+              role="status"
+              className="rounded-xl border border-violet-300/20 bg-violet-500/10 px-4 py-3 text-xs text-violet-100"
+            >
+              {clipboardNotice}
+            </div>
+          )}
+
+          {validationError && (
+            <div
+              role="alert"
+              className="flex items-center gap-2.5 rounded-xl border border-rose-500/35 bg-rose-500/15 px-4 py-3 text-sm font-medium text-rose-200"
+            >
+              <AlertCircle className="h-4 w-4 shrink-0 text-rose-300" aria-hidden="true" />
+              <span>{validationError}</span>
+            </div>
+          )}
+
+          <div className="flex flex-col gap-3 border-t border-violet-200/12 pt-5 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
+            <div className="flex flex-col gap-2.5 sm:flex-row sm:flex-wrap sm:items-center sm:gap-3">
+              <button
+                type="submit"
+                disabled={isAnalyzing}
+                className="btn-cyber-primary inline-flex min-h-[46px] items-center justify-center gap-2 rounded-xl px-6 py-2.5 text-sm font-semibold text-white disabled:cursor-not-allowed disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#D946EF] whitespace-nowrap shrink-0"
+              >
+                {isAnalyzing ? (
+                  <>
+                    <RefreshCw className="h-4 w-4 animate-spin" aria-hidden="true" />
+                    <span>Running ML &amp; URL Forensics...</span>
+                  </>
+                ) : (
+                  <>
+                    <BrainCircuit className="h-4 w-4" aria-hidden="true" />
+                    <span>Analyze Message</span>
+                  </>
+                )}
+              </button>
+
+              <button
+                type="button"
+                disabled={isAnalyzing}
+                onClick={runInstantBrowserMl}
+                className="inline-flex min-h-[46px] items-center justify-center gap-2 rounded-xl border border-violet-400/35 bg-violet-500/12 px-4 py-2.5 text-sm font-medium text-violet-100 transition-colors hover:border-violet-300/60 hover:bg-violet-500/22 disabled:cursor-not-allowed disabled:opacity-60 whitespace-nowrap shrink-0"
+              >
+                <Zap className="h-4 w-4 text-fuchsia-300" aria-hidden="true" />
+                <span>Instant Browser ML</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={isAnalyzing}
+                onClick={handlePasteClipboard}
+                className="inline-flex min-h-[46px] items-center justify-center gap-2 rounded-xl border border-violet-200/20 bg-white/[0.04] px-4 py-2.5 text-sm font-medium text-white transition-colors hover:border-violet-300/40 hover:bg-white/[0.09] disabled:cursor-not-allowed disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#A855F7] whitespace-nowrap shrink-0"
+              >
+                <ClipboardPaste className="h-4 w-4 text-violet-300" aria-hidden="true" />
+                <span>Paste</span>
+              </button>
+            </div>
+
+            <button
+              type="button"
+              disabled={isAnalyzing || (!sender && !message && !analysisResult)}
+              onClick={handleClear}
+              className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl border border-violet-200/16 bg-white/[0.03] px-4 py-2 text-sm font-medium text-[#A5A3C7] transition-colors hover:border-violet-300/35 hover:bg-white/[0.08] hover:text-white disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#A855F7] whitespace-nowrap shrink-0"
+            >
+              <Eraser className="h-4 w-4" aria-hidden="true" />
+              <span>Clear</span>
+            </button>
+          </div>
+        </form>
+      </section>
+
+      {/* Collapsible Pre-Cached Local Demo Scenarios */}
       <section
         aria-labelledby="presets-heading"
         className="overflow-hidden rounded-2xl border border-slate-700/55 bg-[#0D1122]/90 backdrop-blur-xl"
@@ -433,10 +796,10 @@ export function SmsAnalyzerView({
           <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-2">
               <h2 id="presets-heading" className="font-display text-sm font-bold text-white sm:text-base">
-                Interactive Indian Demo Scenarios
+                Campus Demo Scenarios (Pre-Cached + ML)
               </h2>
               <span className="rounded-md border border-slate-700/70 bg-slate-800/80 px-2 py-0.5 font-mono text-[11px] font-medium text-slate-300">
-                {LOCAL_PRESETS.length} Examples · Zero API calls
+                {LOCAL_PRESETS.length} Examples
               </span>
               {activePreset && !demoExpanded && (
                 <span className="rounded-md border border-violet-400/30 bg-violet-500/15 px-2 py-0.5 text-[11px] font-semibold text-violet-200">
@@ -471,7 +834,7 @@ export function SmsAnalyzerView({
                 const isSelected = activePresetId === preset.id;
                 const meta = PRESET_METADATA[preset.id] ?? {
                   description: 'Inspect pre-cached threat report for this sample message.',
-                  Icon: ShieldCheck,
+                  Icon: ShieldAlert,
                   iconSurface: 'border border-violet-300/20 bg-violet-500/15 text-violet-200',
                   riskBadgeClass: 'border border-violet-300/20 bg-violet-500/12 text-violet-200',
                 };
@@ -531,155 +894,16 @@ export function SmsAnalyzerView({
         )}
       </section>
 
-      {/* Main Investigation Workspace Form */}
-      <section
-        ref={workspaceRef}
-        aria-label="SMS Message Investigation Workspace"
-        className="scroll-mt-24 rounded-3xl border border-slate-700/55 bg-[#0D1122]/92 p-4 shadow-[0_20px_50px_-24px_rgba(2,4,18,0.85)] backdrop-blur-xl sm:scroll-mt-28 sm:p-7"
-      >
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/90 pb-4">
-          <div className="flex items-center gap-2">
-            <Globe className="h-4 w-4 text-violet-300" aria-hidden="true" />
-            <h2 className="font-display text-lg font-bold text-white">
-              SMS &amp; URL Investigation Form
-            </h2>
-          </div>
-          <span className="text-xs font-medium text-slate-400">
-            Rate-limited · Server-side keys only
-          </span>
-        </div>
-
-        <form onSubmit={handleSubmit} noValidate className="mt-5 space-y-5">
-          <div>
-            <div className="flex items-baseline justify-between gap-2">
-              <label htmlFor="sms-sender-input" className="text-sm font-semibold text-white">
-                Sender ID or Phone Number{' '}
-                <span className="font-normal text-[#A5A3C7]">(optional)</span>
-              </label>
-              <span className="font-mono text-xs text-[#A5A3C7] tabular-nums">
-                {sender.length} / {MAX_SENDER_LENGTH}
-              </span>
-            </div>
-            <input
-              id="sms-sender-input"
-              name="sender"
-              type="text"
-              maxLength={MAX_SENDER_LENGTH}
-              value={sender}
-              onChange={(e) => handleSenderInput(e.target.value)}
-              placeholder="e.g. +91 9820411920, VM-EDUINF-P, or AX-HDFCBK-T"
-              className="mt-1.5 block w-full rounded-xl border border-slate-700/80 bg-[#070B16] px-4 py-2.5 font-mono text-sm text-white transition-colors placeholder:font-sans placeholder:text-slate-500 focus:border-[#A855F7] focus:bg-[#090E1C] focus:outline-none focus:ring-3 focus:ring-[#8B5CF6]/25"
-            />
-            <p className="mt-1 text-xs text-slate-400">
-              Evaluates Indian TRAI category suffixes (-S, -T, -P, -G) and personal 10-digit
-              impersonation mismatches.
-            </p>
-          </div>
-
-          <div>
-            <div className="flex items-baseline justify-between gap-2">
-              <label htmlFor="sms-message-input" className="text-sm font-semibold text-white">
-                SMS or Chat Message Content
-              </label>
-              <span className="font-mono text-xs text-slate-400 tabular-nums">
-                {message.length} / {MAX_MESSAGE_LENGTH}
-              </span>
-            </div>
-            <textarea
-              ref={messageTextareaRef}
-              id="sms-message-input"
-              name="message"
-              rows={4}
-              maxLength={MAX_MESSAGE_LENGTH}
-              value={message}
-              onChange={(e) => handleMessageInput(e.target.value)}
-              placeholder="Paste the suspicious SMS, WhatsApp, or Telegram message text here..."
-              className="mt-1.5 block w-full rounded-xl border border-slate-700/80 bg-[#070B16] px-4 py-3 text-sm leading-relaxed text-white transition-colors placeholder:text-slate-500 focus:border-[#A855F7] focus:bg-[#090E1C] focus:outline-none focus:ring-3 focus:ring-[#8B5CF6]/25"
-            />
-            <div className="mt-2 flex items-start gap-2 text-xs text-slate-400">
-              <Lock className="mt-0.5 h-3.5 w-3.5 shrink-0 text-slate-400" aria-hidden="true" />
-              <p>
-                <strong className="text-slate-200">Privacy notice:</strong> Never submit real
-                passwords, active OTPs, bank account numbers, or UPI PINs. Submitted messages are
-                processed transiently and never stored in a database.
-              </p>
-            </div>
-          </div>
-
-          {clipboardNotice && (
-            <div
-              role="status"
-              className="rounded-xl border border-violet-300/20 bg-violet-500/10 px-4 py-3 text-xs text-violet-100"
-            >
-              {clipboardNotice}
-            </div>
-          )}
-
-          {validationError && (
-            <div
-              role="alert"
-              className="flex items-center gap-2.5 rounded-xl border border-rose-500/35 bg-rose-500/15 px-4 py-3 text-sm font-medium text-rose-200"
-            >
-              <AlertCircle className="h-4 w-4 shrink-0 text-rose-300" aria-hidden="true" />
-              <span>{validationError}</span>
-            </div>
-          )}
-
-          <div className="flex flex-col gap-3 border-t border-violet-200/12 pt-5 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
-            <div className="flex flex-col gap-2.5 sm:flex-row sm:flex-wrap sm:items-center sm:gap-3">
-              <button
-                type="submit"
-                disabled={isAnalyzing}
-                className="btn-cyber-primary inline-flex min-h-[46px] items-center justify-center gap-2 rounded-xl px-6 py-2.5 text-sm font-semibold text-white disabled:cursor-not-allowed disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#D946EF] whitespace-nowrap shrink-0"
-              >
-                {isAnalyzing ? (
-                  <>
-                    <RefreshCw className="h-4 w-4 animate-spin" aria-hidden="true" />
-                    <span>Analyzing Message...</span>
-                  </>
-                ) : (
-                  <>
-                    <Search className="h-4 w-4" aria-hidden="true" />
-                    <span>Analyze Message</span>
-                  </>
-                )}
-              </button>
-
-              <button
-                type="button"
-                disabled={isAnalyzing}
-                onClick={handlePasteClipboard}
-                className="inline-flex min-h-[46px] items-center justify-center gap-2 rounded-xl border border-violet-200/20 bg-white/[0.04] px-4 py-2.5 text-sm font-medium text-white transition-colors hover:border-violet-300/40 hover:bg-white/[0.09] disabled:cursor-not-allowed disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#A855F7] whitespace-nowrap shrink-0"
-              >
-                <ClipboardPaste className="h-4 w-4 text-violet-300" aria-hidden="true" />
-                <span>Paste from Clipboard</span>
-              </button>
-            </div>
-
-            <button
-              type="button"
-              disabled={isAnalyzing || (!sender && !message && !analysisResult)}
-              onClick={handleClear}
-              className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl border border-violet-200/16 bg-white/[0.03] px-4 py-2 text-sm font-medium text-[#A5A3C7] transition-colors hover:border-violet-300/35 hover:bg-white/[0.08] hover:text-white disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#A855F7] whitespace-nowrap shrink-0"
-            >
-              <Eraser className="h-4 w-4" aria-hidden="true" />
-              <span>Clear</span>
-            </button>
-          </div>
-        </form>
-      </section>
-
       {/* Investigation Output Anchor */}
       <div
         id="analysis-results"
         ref={reportAnchorRef}
         className="scroll-mt-24 pt-2 sm:scroll-mt-28 sm:pt-0"
       >
-        {/* Loading Skeleton with Indeterminate Progress Indicator */}
         {isAnalyzing && (
           <div
             aria-busy="true"
-            aria-label="Running hybrid SMS threat investigation"
+            aria-label="Running ML SMS forensic investigation"
             className="glass-panel overflow-hidden rounded-3xl"
           >
             <div className="h-1 w-full overflow-hidden bg-violet-950/80">
@@ -693,58 +917,14 @@ export function SmsAnalyzerView({
                 </div>
                 <div className="h-16 w-16 animate-pulse rounded-full bg-violet-300/15" />
               </div>
-              <div className="h-24 w-full animate-pulse rounded-2xl bg-violet-300/10" />
-              <div className="grid gap-4 md:grid-cols-3">
-                <div className="h-24 animate-pulse rounded-2xl bg-violet-300/10" />
-                <div className="h-24 animate-pulse rounded-2xl bg-violet-300/10" />
-                <div className="h-24 animate-pulse rounded-2xl bg-violet-300/10" />
-              </div>
               <p className="text-xs font-medium text-violet-200/85">
-                Running deterministic TRAI rules, Gemini Scam DNA classification, and SSRF-protected
-                URL reputation checks...
+                Running CampusShield-SmishNet TF-IDF + Char N-Gram ML classifier, SHAP log-odds
+                attributions, TRAI header checks, and SSRF-safe URL intelligence...
               </p>
             </div>
           </div>
         )}
 
-        {/* API Error State with Retry */}
-        {apiError && !isAnalyzing && (
-          <div
-            role="alert"
-            className="rounded-3xl border border-rose-500/35 bg-rose-500/12 p-6 text-rose-100 backdrop-blur-xl"
-          >
-            <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
-              <div className="flex items-start gap-3">
-                <AlertCircle className="mt-0.5 h-5 w-5 shrink-0 text-rose-400" aria-hidden="true" />
-                <div>
-                  <h2 className="font-display text-base font-bold text-white">
-                    Analysis Could Not Be Completed
-                  </h2>
-                  <p className="mt-1 text-sm leading-relaxed text-rose-200">{apiError.message}</p>
-                  <p className="mt-2 font-mono text-xs text-rose-300/80">
-                    Code: {apiError.code} · Reference: {apiError.correlationId}
-                    {apiError.retryAfterSeconds
-                      ? ` · Retry after ${apiError.retryAfterSeconds}s`
-                      : ''}
-                  </p>
-                </div>
-              </div>
-
-              {apiError.retryable && (
-                <button
-                  type="button"
-                  onClick={() => void runLiveAnalysis()}
-                  className="inline-flex min-h-[42px] items-center gap-2 rounded-xl border border-rose-400/40 bg-rose-500/25 px-4 py-2 text-sm font-semibold text-white transition-colors hover:bg-rose-500/40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-rose-300 whitespace-nowrap shrink-0"
-                >
-                  <RefreshCw className="h-4 w-4" aria-hidden="true" />
-                  <span>Retry Analysis</span>
-                </button>
-              )}
-            </div>
-          </div>
-        )}
-
-        {/* Inline Five-Section Investigation Report */}
         {analysisResult && !isAnalyzing && (
           <AnalysisReport
             result={analysisResult}
@@ -756,20 +936,19 @@ export function SmsAnalyzerView({
           />
         )}
 
-        {/* Refined Empty State when no analysis is active */}
         {!analysisResult && !isAnalyzing && !apiError && (
           <div className="rounded-3xl border border-dashed border-violet-300/22 bg-[#100D2A]/55 p-8 text-center backdrop-blur-md">
             <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl border border-violet-400/30 bg-violet-500/15 text-violet-300">
               <Search className="h-5 w-5" aria-hidden="true" />
             </div>
             <h2 className="mt-4 font-display text-lg font-bold text-white">
-              Ready for Five-Section Threat Investigation
+              Paste Any Real-Life SMS for ML Forensic Analysis
             </h2>
             <p className="mx-auto mt-2 max-w-2xl text-sm leading-relaxed text-[#A5A3C7]">
-              Choose any of the four Indian demo cards above for an instant local walkthrough, or
-              paste a custom SMS and click <strong className="text-white">Analyze Message</strong>.
-              The full five-section report—SMS Risk Analysis, Scam DNA, URL Intelligence, Combined
-              Verdict, and Recommended Safety Actions—will render inline right here.
+              Try one of the real-life scenario buttons above, or paste your own SMS text and click{' '}
+              <strong className="text-white">Analyze Message</strong>. You’ll see a realistic SMS
+              heatmap, ML scam probability, 8-class intent prediction, SHAP-style feature drivers,
+              and SSRF-safe URL intelligence.
             </p>
           </div>
         )}

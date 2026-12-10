@@ -25,6 +25,8 @@ import type {
   UrlThreatClassification,
 } from '../../shared/types.ts';
 import { splitMessageIntoSegments } from '../lib/apiClient.ts';
+import { runInstantClientMlPreview } from '../lib/mlClient.ts';
+import { MlForensicsPanel } from './MlForensicsPanel.tsx';
 import type { ToastTone } from './ToastContainer.tsx';
 
 interface AnalysisReportProps {
@@ -267,10 +269,15 @@ export function AnalysisReport({
 
   const sourceLabel =
     result.source === 'preset_local'
-      ? 'Local Demo Preset (Zero API Calls)'
-      : result.source === 'local_fallback'
-        ? 'Local Deterministic Fallback (AI Unavailable)'
-        : 'Live Hybrid Threat Analysis';
+      ? 'Local Demo Preset + In-Browser ML Forensics'
+      : result.source === 'ml_offline'
+        ? 'In-Browser ML Forensics (Offline Mode)'
+        : result.source === 'local_fallback'
+          ? 'CampusShield-SmishNet ML + Local Checks'
+          : 'CampusShield-SmishNet ML + URL Forensics';
+
+  const effectiveMl =
+    result.mlAnalysis ?? runInstantClientMlPreview(result.sender, result.message);
 
   return (
     <motion.div
@@ -306,6 +313,16 @@ export function AnalysisReport({
             </button>
           )}
         </div>
+      )}
+
+      {/* ML Forensics & Token Attribution Lab */}
+      {effectiveMl && (
+        <MlForensicsPanel
+          sender={result.sender}
+          message={result.message}
+          senderAnalysis={result.senderAnalysis}
+          ml={effectiveMl}
+        />
       )}
 
       {/* SECTION 1 — SMS Risk Analysis */}

@@ -314,9 +314,11 @@ export function MyMessagesView({
               const sourceText =
                 entry.source === 'preset_local'
                   ? 'Local Preset'
-                  : entry.source === 'local_fallback'
-                    ? 'Local Fallback'
-                    : 'Live Hybrid';
+                  : entry.source === 'ml_offline'
+                    ? 'Browser ML'
+                    : entry.source === 'local_fallback'
+                      ? 'ML + Local Checks'
+                      : 'ML + URL Forensics';
 
               return (
                 <article

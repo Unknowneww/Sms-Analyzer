@@ -1,5 +1,6 @@
 import { API_VERSION, type AnalysisResponse, type ScamDnaItem } from '../../shared/types.ts';
 import { STANDARD_DISCLAIMER, type AnalyzeRequestInput } from '../../shared/schemas.ts';
+import { analyzeSmsWithMl, buildMlNarrative } from '../../shared/ml/inference.ts';
 import { runDeterministicAnalysis } from './deterministic.ts';
 import {
   analyzeWithGemini,
@@ -27,15 +28,18 @@ export interface PipelineDependencies {
   geminiMaxRetries?: number;
   geminiBaseBackoffMs?: number;
   disableGeminiFallback?: boolean;
+  enableOptionalGemini?: boolean;
 }
 
-function mergeScamDna(modelDna: ScamDnaItem[], localDna: ScamDnaItem[]): ScamDnaItem[] {
-  const merged = [...modelDna];
-  const seen = new Set<string>(modelDna.map((d) => d.technique));
-  for (const item of localDna) {
-    if (!seen.has(item.technique)) {
-      seen.add(item.technique);
-      merged.push(item);
+function mergeScamDna(...lists: ScamDnaItem[][]): ScamDnaItem[] {
+  const merged: ScamDnaItem[] = [];
+  const seen = new Set<string>();
+  for (const list of lists) {
+    for (const item of list) {
+      if (!seen.has(item.technique)) {
+        seen.add(item.technique);
+        merged.push(item);
+      }
     }
   }
   return merged;
@@ -43,7 +47,7 @@ function mergeScamDna(modelDna: ScamDnaItem[], localDna: ScamDnaItem[]): ScamDna
 
 function isFallbackEligibleGeminiError(err: unknown): err is GeminiProviderError {
   if (!(err instanceof GeminiProviderError)) return false;
-  // Configuration/credential errors must surface cleanly (HTTP 503), never silently masked
+  // Configuration/credential errors must surface cleanly (HTTP 503) when Gemini is explicitly invoked
   return (
     err.code === 'GEMINI_RATE_LIMITED' ||
     err.code === 'GEMINI_TIMEOUT' ||
@@ -59,7 +63,11 @@ export async function runHybridAnalysisPipeline(
   // Stage 1: Deterministic text, local Scam DNA, and TRAI sender/header checks
   const deterministic = runDeterministicAnalysis(input.sender, input.message);
 
-  // Stage 3 starts immediately in parallel with Stage 2 (Gemini primary AI)
+  // Stage 2: Trained Machine Learning Classifier (TF-IDF + Char N-Grams + Behavioral LogReg & Softmax)
+  const mlAnalysis = analyzeSmsWithMl(input.sender, input.message);
+  const mlNarrative = buildMlNarrative(mlAnalysis, Boolean(input.sender.trim()));
+
+  // Stage 3 starts immediately in parallel: SSRF-hardened URL intelligence
   const urlPromise = input.verifyUrls
     ? inspectUrls(deterministic.extractedUrls, {
         ...deps.urlOptions,
@@ -71,58 +79,82 @@ export async function runHybridAnalysisPipeline(
         skipLiveLookups: true,
       });
 
-  // Stage 2: Gemini primary AI analysis with transparent local-only graceful fallback on quota/timeout
+  // Optional Stage 2b: External Gemini contextual enrichment (only when explicitly configured or injected)
+  const shouldInvokeGemini =
+    Boolean(deps.geminiCaller) ||
+    Boolean(deps.enableOptionalGemini) ||
+    Boolean(process.env.GEMINI_API_KEY?.trim());
+
   let modelResult: SanitizedModelAnalysis | null = null;
   let fallbackNotice: string | undefined;
+  let geminiErroredToFallback = false;
 
-  const geminiCooldown = !deps.disableGeminiFallback
-    ? await isProviderInCooldown('gemini', deps.redisOptions)
-    : { active: false };
+  if (shouldInvokeGemini) {
+    const geminiCooldown = !deps.disableGeminiFallback
+      ? await isProviderInCooldown('gemini', deps.redisOptions)
+      : { active: false };
 
-  if (geminiCooldown.active) {
-    fallbackNotice =
-      'AI analysis is temporarily cooling down after a recent provider quota or timeout event. Showing deterministic local Scam DNA, TRAI sender, and URL intelligence checks only.';
-    logServerEvent('info', 'gemini_fallback_cooldown_active', { reason: geminiCooldown.reason });
-  } else {
-    try {
-      modelResult = await analyzeWithGemini(input.sender, input.message, {
-        caller: deps.geminiCaller,
-        timeoutMs: deps.geminiTimeoutMs,
-        maxRetries: deps.geminiMaxRetries,
-        baseBackoffMs: deps.geminiBaseBackoffMs,
-      });
-    } catch (err) {
-      if (!deps.disableGeminiFallback && isFallbackEligibleGeminiError(err)) {
-        const cooldownSec =
-          err.code === 'GEMINI_RATE_LIMITED'
-            ? GEMINI_RATE_LIMIT_COOLDOWN_SECONDS
-            : GEMINI_OUTAGE_COOLDOWN_SECONDS;
-        await setProviderCooldown('gemini', cooldownSec, err.code, deps.redisOptions);
+    if (geminiCooldown.active) {
+      geminiErroredToFallback = true;
+      fallbackNotice =
+        'External AI enrichment is temporarily cooling down. Showing CampusShield-SmishNet ML, deterministic Scam DNA, TRAI sender, and URL intelligence checks.';
+      logServerEvent('info', 'gemini_fallback_cooldown_active', { reason: geminiCooldown.reason });
+    } else {
+      try {
+        modelResult = await analyzeWithGemini(input.sender, input.message, {
+          caller: deps.geminiCaller,
+          timeoutMs: deps.geminiTimeoutMs,
+          maxRetries: deps.geminiMaxRetries,
+          baseBackoffMs: deps.geminiBaseBackoffMs,
+        });
+      } catch (err) {
+        if (!deps.disableGeminiFallback && isFallbackEligibleGeminiError(err)) {
+          await setProviderCooldown(
+            'gemini',
+            err.code === 'GEMINI_RATE_LIMITED'
+              ? GEMINI_RATE_LIMIT_COOLDOWN_SECONDS
+              : GEMINI_OUTAGE_COOLDOWN_SECONDS,
+            err.code,
+            deps.redisOptions,
+          );
+          geminiErroredToFallback = true;
+          fallbackNotice =
+            err.code === 'GEMINI_RATE_LIMITED'
+              ? 'External AI temporarily reached its quota limit. Showing CampusShield-SmishNet ML, deterministic Scam DNA, TRAI sender, and URL intelligence results instead.'
+              : 'External AI timed out or was temporarily unavailable. Showing CampusShield-SmishNet ML, deterministic Scam DNA, TRAI sender, and URL intelligence results instead.';
 
-        fallbackNotice =
-          err.code === 'GEMINI_RATE_LIMITED'
-            ? 'Gemini AI temporarily reached its rate or quota limit. Showing transparent local Scam DNA, TRAI sender, and URL intelligence results instead.'
-            : 'Gemini AI timed out or was temporarily unavailable. Showing transparent local Scam DNA, TRAI sender, and URL intelligence results instead.';
-
-        logServerEvent('warn', 'gemini_transparent_local_fallback', { code: err.code });
-      } else {
-        throw err;
+          logServerEvent('warn', 'gemini_transparent_local_fallback', { code: err.code });
+        } else {
+          throw err;
+        }
       }
     }
   }
 
   const urlIntelligence = await urlPromise;
-  const isLocalFallback = modelResult === null;
-  const effectiveScamDna =
-    modelResult === null
-      ? deterministic.localScamDna
-      : mergeScamDna(modelResult.scamDna, deterministic.localScamDna);
+  const isLocalFallback = geminiErroredToFallback;
+  const effectiveScamDna = mergeScamDna(
+    modelResult?.scamDna ?? [],
+    deterministic.localScamDna,
+    mlNarrative.mlScamDna,
+  );
 
-  // Stage 4: Combined Investigation Verdict without double-counting
+  // Stage 4: Combined Investigation Verdict reconciling ML, deterministic, optional AI, and URL Intel
   const reconciled = buildCombinedVerdict(deterministic, modelResult, urlIntelligence, {
     isLocalFallback,
     mergedScamDna: effectiveScamDna,
+    mlAnalysis,
+    mlHighlightedPhrases: mlNarrative.highlightedPhrases,
+    mlRedFlags: mlNarrative.redFlags,
   });
+
+  const resolvedExplanation = modelResult
+    ? modelResult.explanation
+    : deterministic.triggers.length > 0 && mlAnalysis.scamPercentage < 35
+      ? deterministic.localExplanation
+      : mlNarrative.explanation;
+
+  const resolvedSafeNextStep = modelResult ? modelResult.safeNextStep : mlNarrative.safeNextStep;
 
   return {
     apiVersion: API_VERSION,
@@ -135,13 +167,14 @@ export async function runHybridAnalysisPipeline(
     riskScore: reconciled.riskScore,
     highlightedPhrases: reconciled.mergedHighlightedPhrases,
     redFlags: reconciled.mergedRedFlags,
-    explanation: modelResult ? modelResult.explanation : deterministic.localExplanation,
-    safeNextStep: modelResult ? modelResult.safeNextStep : deterministic.localSafeNextStep,
+    explanation: resolvedExplanation,
+    safeNextStep: resolvedSafeNextStep,
     senderAnalysis: deterministic.senderAnalysis,
     scamDna: effectiveScamDna,
     urlIntelligence,
     combinedVerdict: reconciled.combinedVerdict,
     safetyActions: reconciled.safetyActions,
     disclaimer: STANDARD_DISCLAIMER,
+    mlAnalysis,
   };
 }
